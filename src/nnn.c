@@ -28,6 +28,8 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <asm-generic/errno.h>
+#include <linux/limits.h>
 #define _FILE_OFFSET_BITS 64 /* Support large files on 32-bit glibc */
 
 #if defined(__linux__) || defined(MINGW) || defined(__MINGW32__) \
@@ -99,6 +101,7 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#include <aio.h>
 #include <unistd.h>
 #include <stddef.h>
 #include <wctype.h>
@@ -442,6 +445,7 @@ static int nselected;
 #ifndef NOFIFO
 static int fifofd = -1;
 #endif
+static int overwr = 'a';
 static int devnullfd = -1;
 static time_t gtimesecs;
 static uint_t idletimeout, selbufpos, selbuflen;
@@ -475,6 +479,7 @@ static char hostname[_POSIX_HOST_NAME_MAX + 1];
 #ifndef NOFIFO
 static char *fifopath;
 #endif
+static int cpmv_fifofd;
 static ullong_t *ihashbmp;
 static struct entry *pdents;
 static blkcnt_t dir_blocks;
@@ -656,6 +661,10 @@ static char * const utils[] = {
 #define MSG_NOCHANGE     41
 #define MSG_DIR_CHANGED  42
 #define MSG_BM_NAME      43
+#define MSG_CP_MV_OVERWR 44
+
+#define STOP_CPMVS "stop_all_cpmv\n"
+#define CPMV_LINE_FORMAT "%s total:%ld n:%d/%d size:%ld written:%ld filename:%s\n"
 
 static const char * const messages[] = {
 	"",
@@ -702,7 +711,11 @@ static const char * const messages[] = {
 	"unchanged",
 	"dir changed, range sel off",
 	"name: ",
+	" exists, overwrite? 'y'es/['n'o]/'Y'es repeat for any/'N'o don't repeat",
 };
+
+//static int len_msg_cpmvowr=strlen(messages[MSG_CP_MV_OVERWR]);
+static const int len_msg_cpmvowr=72;
 
 /* Supported configuration environment variables */
 #define NNN_OPTS    0
@@ -756,11 +769,6 @@ static const char * const envs[] = {
 #define T_ACCESS 0
 #define T_CHANGE 1
 #define T_MOD    2
-
-#define PROGRESS_CP   "cpg -giRp --"
-#define PROGRESS_MV   "mvg -gi --"
-static char cp[sizeof PROGRESS_CP] = "cp -iRp --";
-static char mv[sizeof PROGRESS_MV] = "mv -i --";
 
 /* Archive commands */
 static char * const archive_cmd[] = {"atool -a", "bsdtar -acvf", "zip -r", "tar -acvf"};
@@ -1153,6 +1161,7 @@ static char *getgrname(gid_t gid)
 
 static inline bool getutil(char *util)
 {
+	// isn't whereis more portable?
 	return spawn("which", util, NULL, NULL, F_NORMAL | F_NOTRACE) == 0;
 }
 
@@ -1452,7 +1461,7 @@ static void handle_key_resize(void)
 	refresh();
 }
 
-/* Clear the old prompt from the info line to the botton of the screen */
+/* Clear the old prompt from the info line to the bottom of the screen */
 static void clearoldprompt(void)
 {
 	move(xlines - 2, 0);
@@ -1742,7 +1751,6 @@ static void clearselection(void)
 {
 	nselected = 0;
 	selbufpos = 0;
-	g_state.selmode = 0;
 	writesel(NULL, 0);
 }
 
@@ -2578,11 +2586,6 @@ static bool plugscript(const char *plugin, uchar_t flags)
 	return FALSE;
 }
 
-static void opstr(char *buf, char *op)
-{
-	snprintf(buf, CMD_LEN_MAX, "xargs -0 sh -c '%s \"$0\" \"$@\" . < /dev/tty' < %s", op, selpath);
-}
-
 static bool rmmulstr(char *buf, bool use_trash)
 {
 	char r = confirm_force(TRUE, use_trash);
@@ -2638,56 +2641,298 @@ static void xrmfromsel(char *path, char *fpath)
 #endif
 }
 
-static bool cpmv_rename(int choice, const char *path)
+//static bool cpmv_rename(int choice, const char *path)
+//{
+//	// man aio
+//	int fd;
+//	uint_t count = 0, lines = 0;
+//	bool ret = FALSE;
+//	char *cmd = (choice == 'c' ? cp : mv);
+//	char buf[sizeof(patterns[P_CPMVRNM]) + (MAX(sizeof(cp), sizeof(mv))) + (PATH_MAX << 1)];
+//
+//	fd = create_tmp_file();
+//	if (fd == -1)
+//		return ret;
+//
+//	/* selsafe() returned TRUE for this to be called */
+//	if (!selbufpos) {
+//		snprintf(buf, sizeof(buf), "tr '\\0' '\\n' < %s > %s", selpath, g_tmpfpath);
+//		spawn(utils[UTIL_SH_EXEC], buf, NULL, NULL, F_CLI);
+//
+//		count = entries_in_file(fd, buf, sizeof(buf), NEWLINE_CHAR);
+//		if (!count)
+//			goto finish;
+//	} else
+//		seltofile(fd, &count, NEWLINE);
+//
+//	close(fd);
+//
+//	snprintf(buf, sizeof(buf), patterns[P_CPMVFMT], g_tmpfpath);
+//	spawn(utils[UTIL_SH_EXEC], buf, NULL, NULL, F_CLI);
+//
+//	spawn((cfg.waitedit ? enveditor : editor), g_tmpfpath, NULL, NULL, F_CLI);
+//
+//	fd = open(g_tmpfpath, O_RDONLY);
+//	if (fd == -1)
+//		goto finish;
+//
+//	lines = entries_in_file(fd, buf, sizeof(buf), NEWLINE_CHAR);
+//	DPRINTF_U(count);
+//	DPRINTF_U(lines);
+//	if (!lines || (2 * count != lines)) {
+//		DPRINTF_S("num mismatch");
+//		goto finish;
+//	}
+//
+//	snprintf(buf, sizeof(buf), patterns[P_CPMVRNM], path, g_tmpfpath, cmd);
+//	if (!spawn(utils[UTIL_SH_EXEC], buf, NULL, NULL, F_CLI | F_CHKRTN))
+//		ret = TRUE;
+//finish:
+//	if (fd >= 0)
+//		close(fd);
+//
+//	return ret;
+//}
+
+// Since file can change at any time we provide bool
+// to force line skip only at the end of the loop.
+static bool is_cpmv_stop(bool skip_line){
+	int cur = lseek(cpmv_fifofd, 0, SEEK_CUR);
+	int size = strlen(STOP_CPMVS);
+	char *buf = malloc(size);
+	read(cpmv_fifofd, buf, size);
+	if (strcmp(buf, STOP_CPMVS) == 0){
+		free(buf);
+		if (!skip_line)
+			lseek(cpmv_fifofd, cur, SEEK_SET);
+		return true;
+	}
+	lseek(cpmv_fifofd, cur, SEEK_SET);
+	free(buf);
+	return false;
+}
+
+static void asynccp()
 {
-	int fd;
-	uint_t count = 0, lines = 0;
-	bool ret = FALSE;
-	char *cmd = (choice == 'c' ? cp : mv);
-	char buf[sizeof(patterns[P_CPMVRNM]) + (MAX(sizeof(cp), sizeof(mv))) + (PATH_MAX << 1)];
+	// NOTE:
+	// use pwd to determine current path where you will be moving selection
+	// path = to original singlefile
+	// newpath ?= probably pwd
+	// selpath = path to file containing selection
 
-	fd = create_tmp_file();
-	if (fd == -1)
-		return ret;
+	// should we even check this? This is checked before
+	//if (isselfileempty() || !selsafe()){
+	//	printmsg("selection file empty");
+	//	return;
+	//}
 
-	/* selsafe() returned TRUE for this to be called */
-	if (!selbufpos) {
-		snprintf(buf, sizeof(buf), "tr '\\0' '\\n' < %s > %s", selpath, g_tmpfpath);
-		spawn(utils[UTIL_SH_EXEC], buf, NULL, NULL, F_CLI);
-
-		count = entries_in_file(fd, buf, sizeof(buf), NEWLINE_CHAR);
-		if (!count)
-			goto finish;
-	} else
-		seltofile(fd, &count, NEWLINE);
-
-	close(fd);
-
-	snprintf(buf, sizeof(buf), patterns[P_CPMVFMT], g_tmpfpath);
-	spawn(utils[UTIL_SH_EXEC], buf, NULL, NULL, F_CLI);
-
-	spawn((cfg.waitedit ? enveditor : editor), g_tmpfpath, NULL, NULL, F_CLI);
-
-	fd = open(g_tmpfpath, O_RDONLY);
-	if (fd == -1)
-		goto finish;
-
-	lines = entries_in_file(fd, buf, sizeof(buf), NEWLINE_CHAR);
-	DPRINTF_U(count);
-	DPRINTF_U(lines);
-	if (!lines || (2 * count != lines)) {
-		DPRINTF_S("num mismatch");
-		goto finish;
+	int sfd = open(selpath, O_RDONLY);
+	struct stat ssb;
+	if (stat(selpath, &ssb)){
+		DPRINTF_S(strerror(errno));
+		return;
 	}
 
-	snprintf(buf, sizeof(buf), patterns[P_CPMVRNM], path, g_tmpfpath, cmd);
-	if (!spawn(utils[UTIL_SH_EXEC], buf, NULL, NULL, F_CLI | F_CHKRTN))
-		ret = TRUE;
-finish:
-	if (fd >= 0)
-		close(fd);
+	char *buf = malloc(ssb.st_size+1);
+	buf[ssb.st_size]='\0';
+	if(read(sfd,buf,ssb.st_size) < ssb.st_size){
+		DPRINTF_S(strerror(errno));
+		close(sfd);
+		free(buf);
+		return;
+	}
+	close(sfd);
+	
+	char *cwd = get_current_dir_name();
+	if (access(cwd, W_OK)){
+		// can't write to current directory
+		free(cwd);
+		free(buf);
+		DPRINTF_S(strerror(errno));
+		return;
+	}
+	
+	// NOTE: child doesn't inherit semaphores, async ops etc...
+	pid_t pid = fork();
+	if (pid == 0)
+		goto CONTINUE_NNN_EXECUTION;
 
-	return ret;
+	char *tmp = buf;
+	long total_size=0;
+	int count_files=0;
+	while(*tmp!='\0'){
+		// TODO: handle exceptions like:
+		// - can't read file because permissions
+		// - not overwriting
+		// Or maybe ignore and at the end send to fifo 
+		// that everything has finished so artificially will skip 
+		// rest of progress.
+		struct stat fsb;
+		if (stat(tmp, &fsb)){
+			DPRINTF_S(strerror(errno));
+			continue;
+		}
+		total_size+=fsb.st_size;
+		tmp+=strlen(tmp)+1;
+		count_files++;
+	}
+	//dprintf(cpmv_fifofd, "total:%ld copy_to:%s\n", total_size, cwd);
+
+	for(int nth=0; *buf!='\0'; buf+=strlen(buf)+1, nth++){
+		int status = -1;
+		if(access(buf, R_OK))
+			continue; // skip if original file not readable
+
+		char *cwdf = malloc(strlen(cwd)+strlen(buf)+1);
+		memcpy(cwdf, cwd, strlen(cwd)+1);
+		cwdf = strcat(cwdf, basename(buf));
+
+		int ecwdf = access(cwdf, F_OK);
+
+		// TODO: this needs to be rewritten to work with child
+		// in a way that user in child can do stuff and this will wait
+		// in stat window
+		if ((overwr>'a' || overwr == '\n') && !ecwdf){
+			char *msg = malloc(strlen(cwdf)+len_msg_cpmvowr+1);
+			memcpy(msg, cwdf, strlen(cwdf)+1);
+			msg = strcat(msg, messages[MSG_CP_MV_OVERWR]);
+			while (overwr != '\n' && overwr != 'y' &&overwr != 'n' &&overwr != 'Y' &&overwr != 'N')
+				overwr = get_input(msg);
+			free(msg);
+			//if (is_cpmv_stop(false) || overwr == "Ctrl-c")
+			//	break;
+		}
+
+		if (overwr == '\n' || overwr == 'n' || overwr == 'N')
+			continue; // skips existing file
+
+		struct stat fsb;
+		if (stat(buf, &fsb)){
+			DPRINTF_S(strerror(errno));
+			break;
+		}
+
+		mode_t mode = fsb.st_mode & ~S_IFMT;
+		if(S_ISDIR(fsb.st_mode)){
+			mkdir(cwdf, mode)?(void)DPRINTF_S(strerror(errno))1:0;
+			continue;
+		}
+
+		if(S_ISLNK(fsb.st_mode)) {
+			// this might cause problems for some fs
+			char path[PATH_MAX];
+			int len = readlink(buf, path, PATH_MAX);
+			path[len]='\0';
+			symlink(path, cwdf)?(void)DPRINTF_S(strerror(errno))1:0;
+			continue;
+		}
+
+
+		int rfd = open(buf, O_RDONLY);
+		int wfd = open(cwdf, O_RDWR | O_CREAT | O_TRUNC, mode);
+		if (rfd == -1 || wfd == -1)
+			continue; // TODO
+
+		//// traditional approach
+		//char *fbuf = malloc(fsb.st_blksize);
+		//int r = 0;
+		//int total_read=0;
+		//while(total_read!=fsb.st_blksize){
+		//	r = read(rfd,fbuf,fsb.st_blksize);
+		//	// put here animation
+		//	total_read+=r;
+		//	write(wfd, fbuf, r);
+		//}
+
+		// async approach
+		long nalloc=0;
+		struct aiocb *aiocb_list = malloc(fsb.st_size/fsb.st_blksize*sizeof(struct aiocb));
+		for (long i = 0; i<fsb.st_size/fsb.st_blksize; i++){
+			{
+				aiocb_list[i].aio_fildes=rfd;
+				aiocb_list[i].aio_offset=i*fsb.st_blksize; // +1 maybe
+				aiocb_list[i].aio_buf=malloc(fsb.st_blksize);
+				aiocb_list[i].aio_nbytes=fsb.st_blksize;
+			}
+			if (aio_read(&aiocb_list[i])){
+				free((void*)aiocb_list[i].aio_buf);
+				DPRINTF_S(strerror(errno));
+				continue; //TODO: maybe should retry
+			}
+			nalloc = i;
+			if (is_cpmv_stop(false))
+				goto FREE_AIO;
+		}
+
+		// NOTE: this might be unnecessary, see approach below
+		status = aio_suspend((const struct aiocb *const *)aiocb_list, fsb.st_size/fsb.st_blksize, NULL);
+		if (status){
+			DPRINTF_S(strerror(errno));
+			goto FREE_AIO;
+		}
+
+
+		for (long i = 0; i<fsb.st_size/fsb.st_blksize; i++){
+			//status = aio_suspend((const struct aiocb *const *)&aiocb_list[i], 1, NULL);
+			while (aio_error(&aiocb_list[i]) == EINPROGRESS)
+				sleep(100);
+			{
+				aiocb_list[i].aio_nbytes=aio_return(&aiocb_list[i]);
+				aiocb_list[i].aio_fildes=wfd;
+				//aiocb_list[i].aio_offset=i*fsb.st_blksize; // +1 maybe
+				//aiocb_list[i].aio_buf=aiocb_list[i].aio_buf;
+			}
+			if (aio_write(&aiocb_list[i])){
+				free((void*)aiocb_list[i].aio_buf);
+				DPRINTF_S(strerror(errno));
+				continue; //TODO: maybe should retry
+			}
+			if (is_cpmv_stop(false))
+				goto FREE_AIO;
+		}
+
+		status=aio_suspend((const struct aiocb *const *)aiocb_list, fsb.st_size/fsb.st_blksize, NULL);
+		if (status)
+			DPRINTF_S(strerror(errno))
+
+	FREE_AIO:
+		if (is_cpmv_stop(false)){
+			aio_cancel(rfd, NULL);
+			aio_cancel(wfd, NULL);
+		}
+		for (long i = 0; i<nalloc; i++){
+			if (status == 0){
+				while (aio_error(&aiocb_list[i]) == EINPROGRESS)
+					sleep(100);
+				dprintf(cpmv_fifofd, CPMV_LINE_FORMAT, 
+					    "Copying",
+					    total_size,
+					    nth,
+					    count_files,
+					    fsb.st_size,
+					    aio_return(&aiocb_list[i]), // cwd,
+					    cwdf);
+			}
+			free((void*)aiocb_list[i].aio_buf);
+		}
+		close(rfd);
+		close(wfd);
+		free(cwdf);
+		free(aiocb_list);
+
+		if (is_cpmv_stop(true)){
+			break;
+		}
+	}
+CONTINUE_NNN_EXECUTION:
+	// TODO: kill only if child doesn't do job,
+	// if child copies/moves then ctrl-c should kill all copying processes
+	if (pid != 0) {
+		dprintf(cpmv_fifofd, "finished_copy_to:%s\n", cwd);
+		kill(pid,SIGTERM);
+	}
+	free(cwd);
+	free(buf);
 }
 
 static bool cpmvrm_selection(enum action sel, char *path)
@@ -2706,22 +2951,25 @@ static bool cpmvrm_selection(enum action sel, char *path)
 
 	switch (sel) {
 	case SEL_CP:
-		opstr(g_buf, cp);
+		asynccp();
 		break;
 	case SEL_MV:
-		opstr(g_buf, mv);
+		//asyncmv();
 		break;
 	case SEL_CPMVAS:
+		// TODO: async
 		r = get_input(messages[MSG_CP_MV_AS]);
 		if (r != 'c' && r != 'm') {
 			printmsg(messages[MSG_INVALID_KEY]);
 			return FALSE;
 		}
 
-		if (!cpmv_rename(r, path)) {
-			printmsg(messages[MSG_FAILED]);
-			return FALSE;
-		}
+		// FIX: when implemented
+			free(path);
+		//if (!cpmv_rename(r, path)) {
+		//	printmsg(messages[MSG_FAILED]);
+		//	return FALSE;
+		//}
 		break;
 	default: /* SEL_TRASH, SEL_RM_RF */
 		if (!rmmulstr(g_buf, trashcmd && (sel == SEL_TRASH))) {
@@ -3071,7 +3319,7 @@ static int entrycmp(const void *va, const void *vb)
 			return 1;
 		if (pb->sec < pa->sec)
 			return -1;
-		/* If sec matches, comare nsec */
+		/* If sec matches, compare nsec */
 		if (pb->nsec > pa->nsec)
 			return 1;
 		if (pb->nsec < pa->nsec)
@@ -6590,6 +6838,69 @@ static bool set_time_type(int *presel)
 	return ret;
 }
 
+static void cpmv_statusbar(long *written, long *sum_written)
+{
+	char *buf = malloc(PATH_MAX+256); // +number to fit CPMV_LINE_FORMAT
+	char c=' ';
+	int offset = lseek(cpmv_fifofd, 0, SEEK_CUR);
+	for (int i = 0; c!='\n' && c!=EOF; i++){
+		read(cpmv_fifofd, &c, 1);
+		buf[i] = c;
+		if (c==EOF){
+			lseek(cpmv_fifofd, offset, SEEK_SET);
+			free(buf);
+			return;
+		}
+	}
+	lseek(cpmv_fifofd, offset, SEEK_SET);
+
+	char filename[PATH_MAX] = {};
+	char op[8] = {};
+	long fsize;
+	long fwrite;
+	long total_size;
+	int count_files;
+	int nth;
+
+	int status = sscanf(buf, CPMV_LINE_FORMAT, 
+		op,
+		&total_size,
+		&nth,
+		&count_files,
+		&fsize, 
+		&fwrite, 
+		filename);
+
+	//if (status != EOF) { 
+	if (status < 7) { 
+		printw("%s file %d/%d: %s\n", op, nth, count_files, filename);
+
+		// TODO: we could add option/toggle to show status in b, B, Mb, MB, Gb...
+		long conversion = 1000000;
+		char *format = "Mb";
+		fsize = fsize/(8*conversion);
+		*written += fwrite / (8*conversion);
+		*sum_written += fwrite / (8*conversion);
+
+		int perc_written = *written / fsize * 100;
+		int perc_sum_written = *sum_written / total_size * 100;
+
+		// TODO: discussion whether 2 or 1 bars
+		int width = (COLS-100)/2; // left and right progress bar
+		int iw = fsize/width*(*written);
+		int isw = fsize/width*(*sum_written);
+		printw("%d%%/100%%, File Size: %ld/%ld%s %.*s%.*s", perc_written, *written, fsize, format, iw, "=", width-iw, "-");
+		printw(" | Total %d%%/100%%, Size: %ld/%ld%s %.*s%.*s \n", perc_sum_written, *sum_written, total_size, format, isw, "=", width-isw, "-");
+
+		if (perc_written>=100)
+			*written=0;
+		if (perc_sum_written>=100)
+			*sum_written=0;
+	}
+
+	free(buf);
+}
+
 static void statusbar(char *path)
 {
 	int i = 0, len = 0;
@@ -7080,11 +7391,14 @@ begin:
 	haiku_nm_active = haiku_watch_dir(haiku_hnd, path) == EXIT_SUCCESS;
 #endif
 
+	long sum_written=0;
+	long written=0;
 	while (1) {
 		/* Do not do a double redraw in filterentries */
 		if ((presel != FILTER) || !filterset()) {
 			redraw(path);
 			statusbar(path);
+			cpmv_statusbar(&written, &sum_written);
 		}
 
 nochange:
@@ -7855,12 +8169,16 @@ nochange:
 				}
 			}
 
+			// TODO: this jumps to new path 
+			// but if async used we never know what
+			// will finish first(jump before file even created?, needs rewrite to async
 			(nselected == 1 && (sel == SEL_CP || sel == SEL_MV))
 				? mkpath(path, xbasename(pselbuf), newpath)
 				: (newpath[0] = '\0');
 
 			endselection(TRUE);
 
+			// TODO: this needs rewrite to async
 			if (!cpmvrm_selection(sel, path)) {
 				presel = MSGWAIT;
 				goto nochange;
@@ -8570,7 +8888,6 @@ static void usage(void)
 		" -p file selection file [-:stdout]\n"
 		" -P key  run plugin key\n"
 		" -Q      no quit confirmation\n"
-		" -r      use advcpmv patched cp, mv\n"
 		" -R      no rollover at edges\n"
 #ifndef NOSSN
 		" -s name load session by name\n"
@@ -8742,6 +9059,13 @@ int main(int argc, char *argv[])
 	int env_opts_id = env_opts ? (int)xstrlen(env_opts) : -1;
 	bool hist_file = FALSE;
 
+	char *cpmv_fifopath = "/tmp/nnn_cpmv.fifo.XXXXXX";
+	cpmv_fifofd = mkstemp(cpmv_fifopath);
+	if (cpmv_fifofd == -1) {
+		xerror();
+		return EXIT_FAILURE;
+	}
+
 	while ((opt = (env_opts_id > 0
 		       ? env_opts[--env_opts_id]
 		       : getopt(argc, argv, "aAb:BcCdDeEfF:gHiJKl:nNop:P:QrRs:St:T:uUVx0h"))) != -1) {
@@ -8851,12 +9175,6 @@ int main(int argc, char *argv[])
 			break;
 		case 'Q':
 			g_state.forcequit = 1;
-			break;
-		case 'r':
-#ifdef __linux__
-			memcpy(cp, PROGRESS_CP, sizeof PROGRESS_CP);
-			memcpy(mv, PROGRESS_MV, sizeof PROGRESS_MV);
-#endif
 			break;
 		case 'R':
 			cfg.rollover = 0;
@@ -9283,6 +9601,8 @@ int main(int argc, char *argv[])
 	if (fifofd != -1)
 		close(fifofd);
 #endif
+	close(cpmv_fifofd);
+	unlink(cpmv_fifopath);
 
 	return opt;
 }
