@@ -95,6 +95,10 @@ enum action {
 	SEL_SELEDIT,
 	SEL_CP,
 	SEL_MV,
+	SEL_YCPMV,
+	SEL_YCPMVALL,
+	SEL_NCPMV,
+	SEL_NCPMVALL,
 	SEL_CPMVAS,
 	SEL_TRASH,
 	SEL_RM_RF,
@@ -236,6 +240,15 @@ static struct key bindings[] = {
 	/* Move from selection buffer */
 	{ 'v',            SEL_MV },
 	{ CONTROL('V'),   SEL_MV },
+	// TODO: chose better binds or come up with better solution
+	/* Yes, overwrite current file */
+	{ 'y',            SEL_YCPMV },
+	/* No, don't overwrite current file */
+	{ 'n',            SEL_NCPMV },
+	/* Yes, overwrite all files */
+	{ 'Y',            SEL_YCPMVALL },
+	/* No, don't overwrite all file */
+	{ 'N',            SEL_NCPMVALL },
 	/* Copy/move from selection buffer and rename */
 	{ 'w',            SEL_CPMVAS },
 	{ CONTROL('W'),   SEL_CPMVAS },
@@ -247,7 +260,7 @@ static struct key bindings[] = {
 	{ 'o',            SEL_OPENWITH },
 	{ CONTROL('O'),   SEL_OPENWITH },
 	/* Create a new file */
-	{ 'n',            SEL_NEW },
+	{ 'F',            SEL_NEW },
 	/* Show rename prompt */
 	{ CONTROL('R'),   SEL_RENAME },
 	/* Rename contents of current dir */
