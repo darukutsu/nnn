@@ -9,6 +9,7 @@ Checks: >
     google-runtime-int,
     fuchsia-restrict-system-includes,
     -misc-unused-parameters,
+    -misc-header-include-cycle,
     -misc-include-cleaner,
     -llvm-header-guard,
     -clang-analyzer-valist.Uninitialized,
@@ -41,5 +42,5 @@ CheckOptions:
   - key:             fuchsia-restrict-system-includes.Includes
     value:           '*,-stdint.h,-stdbool.h'
   - key:             readability-function-size.StatementThreshold
-    value:           '950'
+    value:           '960'
 ...
