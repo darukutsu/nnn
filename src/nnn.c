@@ -215,6 +215,7 @@
 #define ONSCREEN        (xlines - 4) /* Leave top 2 and bottom 2 lines */
 #define COLOR_256       256
 #define CREATE_NEW_KEY  (-1)
+#define SIZE_8KB        (8 * 1024) /* 8 KB in bytes */
 #define SIZE_16MB       (16 * 1024 * 1024) /* 16 MB in bytes */
 #define RM_RECONFIRM    (10) /* Reconfirm rm on deleting more than these number of files */
 
@@ -1805,7 +1806,6 @@ static void invertselbuf(const int pathlen)
 	char *found;
 	int i, nmarked = 0, prev = 0;
 	struct entry *dentp;
-	bool scan = FALSE;
 	selmark *marked = malloc(nselected * sizeof(selmark));
 
 	if (!marked) {
@@ -1817,20 +1817,11 @@ static void invertselbuf(const int pathlen)
 	for (i = 0; i < ndents; ++i) {
 		dentp = &pdents[i];
 
-		if (dentp->flags & FILE_SCANNED) {
-			if (dentp->flags & FILE_SELECTED) {
-				dentp->flags ^= FILE_SELECTED; /* Clear selection status */
-				scan = TRUE;
-			} else {
-				dentp->flags |= FILE_SELECTED;
-				alloclen += pathlen + dentp->nlen;
-			}
-		} else {
+		if (!(dentp->flags & FILE_SCANNED))
 			dentp->flags |= FILE_SCANNED;
-			scan = TRUE;
-		}
 
-		if (scan) {
+		if (dentp->flags & FILE_SELECTED) {
+			dentp->flags ^= FILE_SELECTED; /* Clear selection status */
 			len = pathlen + xstrsncpy(pbuf, dentp->name, NAME_MAX);
 			found = findinsel(findselpos, len);
 			if (found) {
@@ -1852,7 +1843,9 @@ static void invertselbuf(const int pathlen)
 				dentp->flags |= FILE_SELECTED;
 				alloclen += pathlen + dentp->nlen;
 			}
-			scan = FALSE;
+		} else {
+			dentp->flags |= FILE_SELECTED;
+			alloclen += pathlen + dentp->nlen;
 		}
 	}
 
@@ -1868,11 +1861,8 @@ static void invertselbuf(const int pathlen)
 	for (i = 1; i < nmarked; ++i) {
 		if (marked[i].startpos == marked[prev].startpos + marked[prev].len)
 			marked[prev].len += marked[i].len;
-		else {
-			++prev;
-			marked[prev].startpos = marked[i].startpos;
-			marked[prev].len = marked[i].len;
-		}
+		else
+			marked[++prev] = marked[i];
 	}
 
 	/*
@@ -4850,58 +4840,90 @@ static bool get_output(char *command, char *arg1, char *arg2, int fdout, bool pa
  */
 static bool buffer_command_output(char * const cmds[], char *arg1, char *arg2, size_t numcmds, char **content_out, size_t *content_len_out)
 {
-	int fd = create_tmp_file();
-	if (fd == -1)
+	int pipefd[2];
+	if (pipe(pipefd) == -1)
 		return FALSE;
 
-	while (numcmds)
-		get_output(cmds[--numcmds], arg1, arg2, fd, FALSE);
+	/* Execute all commands sequentially, writing to pipe */
+	for (size_t i = numcmds; i > 0; --i) {
+		char *command = cmds[i - 1];
+		if (!command || !*command)
+			continue;
 
-	close(fd);
+		char *argv[EXEC_ARGS_MAX] = {0};
+		int index = 0;
+		char *cmd = parseargs(command, argv, &index);
+		if (!cmd)
+			continue;
 
-	/* Read the temp file content */
-	FILE *fp = fopen(g_tmpfpath, "r");
-	if (!fp) {
-		unlink(g_tmpfpath);
+		if (arg1)
+			argv[index++] = arg1;
+		if (arg2)
+			argv[index++] = arg2;
+
+		pid_t pid = fork();
+		if (pid == 0) {
+			close(pipefd[0]);
+			dup2(pipefd[1], STDOUT_FILENO);
+			dup2(pipefd[1], STDERR_FILENO);
+			close(pipefd[1]);
+			execvp(*argv, argv);
+			_exit(EXIT_SUCCESS);
+		}
+
+		if (pid > 0)
+			waitpid(pid, NULL, 0);
+		free(cmd);
+	}
+
+	close(pipefd[1]);
+
+	/* Read directly from pipe into buffer */
+	size_t content_size = (size_t) SIZE_8KB;
+	size_t content_len = 0;
+	char read_buf[SIZE_8KB];
+
+	char *content = malloc(content_size);
+	if (!content) {
+		close(pipefd[0]);
 		return FALSE;
 	}
 
-	/* Allocate buffer for content */
-	char *content = NULL;
-	size_t content_size = 0;
-	size_t content_len = 0;
-	size_t line_len = 0;
-	char line[4096];
+	while (content_len < (size_t) SIZE_16MB) {
+		ssize_t nread = read(pipefd[0], read_buf, sizeof(read_buf));
+		if (nread <= 0)
+			break;
 
-	/* Read upto 16 MB content from file */
-	while ((content_len < (size_t)SIZE_16MB) && fgets(line, sizeof(line), fp)) {
-		line_len = xstrlen(line);
-		if (content_len + line_len + 1 > content_size) {
-			size_t new_size = content_size ? content_size * 2 : 8192;
+		/* Grow buffer if needed (always reserve space for null terminator) */
+		if (content_len + nread + 1 > content_size) {
+			size_t new_size = content_size;
+			do {
+				new_size *= 2;
+			} while (new_size < content_len + nread + 1);
+
 			char *new_content = realloc(content, new_size);
+
 			if (!new_content) {
 				free(content);
-				fclose(fp);
-				unlink(g_tmpfpath);
+				close(pipefd[0]);
 				return FALSE;
 			}
 			content = new_content;
 			content_size = new_size;
 		}
 
-		if (content) {
-			xstrsncpy(content + content_len, line, content_size - content_len);
-			content_len += line_len;
-		}
+		memcpy(content + content_len, read_buf, nread);
+		content_len += nread;
 	}
-	fclose(fp);
-	unlink(g_tmpfpath);
 
-	if (!content || content_len == 0) {
+	close(pipefd[0]);
+
+	if (content_len == 0) {
 		free(content);
 		return FALSE;
 	}
 
+	content[content_len] = '\0'; // NOLINT
 	*content_out = content;
 	*content_len_out = content_len;
 	return TRUE;
