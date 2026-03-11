@@ -12,7 +12,7 @@ CP ?= cp
 CFLAGS_OPTIMIZATION ?= -O3
 
 O_DEBUG := 0  # debug binary
-O_NORL := 0  # no readline support
+O_NORL := 1  # no readline support
 O_PCRE2 := 0  # link with PCRE2 library
 O_NOLC := 0  # no locale support
 O_NOMOUSE := 0  # no mouse support
@@ -26,8 +26,8 @@ O_BENCH := 0  # benchmark mode (stops at first user input)
 O_NOSSN := 0  # disable session support
 O_NOUG := 0  # disable user, group name in status bar
 O_NOX11 := 0  # disable X11 integration
-O_MATCHFLTR := 0  # allow filters without matches
 O_NOSORT := 0  # disable sorting entries on dir load
+O_DIMFILTERED := 1  # dim characters matching filter (default: enabled)
 
 # User patches
 O_COLEMAK := 0 # change key bindings to colemak compatible layout
@@ -138,12 +138,12 @@ ifeq ($(strip $(O_NOX11)),1)
 	CPPFLAGS += -DNOX11
 endif
 
-ifeq ($(strip $(O_MATCHFLTR)),1)
-	CPPFLAGS += -DMATCHFLTR
-endif
-
 ifeq ($(strip $(O_NOSORT)),1)
 	CPPFLAGS += -DNOSORT
+endif
+
+ifeq ($(strip $(O_DIMFILTERED)),1)
+	CPPFLAGS += -DDIM_FILTERED
 endif
 
 ifeq ($(shell $(PKG_CONFIG) ncursesw && echo 1),1)
